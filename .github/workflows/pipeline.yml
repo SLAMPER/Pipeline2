@@ -1,0 +1,341 @@
+name: Pipeline
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    types: [ closed ]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_VERSION: "10.0.x"
+  BUILD_CONFIGURATION: "Release"
+
+jobs:
+  versioning:
+    name: Version
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'feature/ticket-')
+    outputs:
+      semver: ${{ steps.gitversion.outputs.semVer }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup GitVersion
+        uses: gittools/actions/gitversion/setup@v4
+        with:
+          versionSpec: "6.x"
+
+      - name: Determine version
+        id: gitversion
+        uses: gittools/actions/gitversion/execute@v4
+
+  build-test-scan:
+    name: Build / Test / Quality
+    runs-on: ubuntu-latest
+    needs: [ versioning ]
+    if: >-
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'feature/ticket-')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Setup Java 23
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "23"
+
+      - name: Install quality tools
+        run: |
+          dotnet tool install --global dotnet-sonarscanner
+          dotnet tool install --global dotnet-reportgenerator-globaltool
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Restore
+        run: dotnet restore app/WebApp/WebApp.sln
+
+      - name: Validate SonarQube secrets
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ secrets.SONAR_ORGANIZATION }}
+        run: |
+          test -n "$SONAR_TOKEN" || (echo "Missing SONAR_TOKEN" && exit 1)
+          test -n "$SONAR_PROJECT_KEY" || (echo "Missing SONAR_PROJECT_KEY" && exit 1)
+          test -n "$SONAR_ORGANIZATION" || (echo "Missing SONAR_ORGANIZATION for SonarCloud" && exit 1)
+
+      - name: SonarQube begin
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ secrets.SONAR_ORGANIZATION }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          dotnet sonarscanner begin \
+            /k:"$SONAR_PROJECT_KEY" \
+            /o:"$SONAR_ORGANIZATION" \
+            /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.token="$SONAR_TOKEN" \
+            /d:sonar.scanner.skipJreProvisioning=true \
+            /d:sonar.branch.name="$TARGET_BRANCH" \
+            /d:sonar.scm.revision="$MERGE_SHA" \
+            /d:sonar.exclusions="**/bin/**,**/obj/**,reports/**,**/wwwroot/lib/**,**/*.min.js,**/favicon.ico" \
+            /d:sonar.scm.provider=git \
+            /d:sonar.cs.opencover.reportsPaths="reports/coverage.opencover.xml"
+
+      - name: Build
+        run: dotnet build app/WebApp/WebApp.sln -c ${{ env.BUILD_CONFIGURATION }} --no-restore /p:Version=${{ needs.versioning.outputs.semver }}
+
+      - name: Test
+        run: |
+          mkdir -p TestResults reports
+          COVERAGE_OUTPUT="$GITHUB_WORKSPACE/reports/coverage"
+          dotnet test app/WebApp/WebApp.sln -c ${{ env.BUILD_CONFIGURATION }} --no-build \
+            --logger "trx;LogFileName=test_results.trx" \
+            --results-directory ./TestResults \
+            /p:CollectCoverage=true \
+            /p:CoverletOutput="$COVERAGE_OUTPUT" \
+            /p:CoverletOutputFormat=opencover
+
+      - name: Coverage HTML
+        if: always()
+        run: |
+          reportgenerator \
+            -reports:reports/coverage.opencover.xml \
+            -targetdir:reports/coverage_html \
+            -reporttypes:Html
+
+      - name: SonarQube end
+        if: always()
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+
+      - name: Build quality summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          trx_path = "TestResults/test_results.trx"
+          cov_path = "reports/coverage.opencover.xml"
+
+          total = passed = failed = skipped = "n/a"
+          line_cov = branch_cov = "n/a"
+
+          if os.path.exists(trx_path):
+            try:
+              root = ET.parse(trx_path).getroot()
+              counters = root.find('.//{*}ResultSummary/{*}Counters')
+              if counters is not None:
+                total = counters.attrib.get('total', 'n/a')
+                passed = counters.attrib.get('passed', 'n/a')
+                failed = counters.attrib.get('failed', 'n/a')
+                skipped = counters.attrib.get('notExecuted', 'n/a')
+            except Exception:
+              pass
+
+          if os.path.exists(cov_path):
+            try:
+              root = ET.parse(cov_path).getroot()
+              summary = root.find('.//Summary')
+              if summary is not None:
+                vsp = float(summary.attrib.get('visitedSequencePoints', 0))
+                nsp = float(summary.attrib.get('numSequencePoints', 0))
+                vb = float(summary.attrib.get('visitedBranchPoints', 0))
+                nb = float(summary.attrib.get('numBranchPoints', 0))
+                if nsp > 0:
+                  line_cov = f"{(vsp / nsp) * 100:.1f}%"
+                if nb > 0:
+                  branch_cov = f"{(vb / nb) * 100:.1f}%"
+            except Exception:
+              pass
+
+          summary = f"""## Quality Summary
+
+          | Metric | Value |
+          |---|---|
+          | Total tests | {total} |
+          | Passed | {passed} |
+          | Failed | {failed} |
+          | Skipped | {skipped} |
+          | Line coverage | {line_cov} |
+          | Branch coverage | {branch_cov} |
+
+          Artifacts:
+          - `test-results`
+          - `quality-report`
+          """
+
+          os.makedirs("reports", exist_ok=True)
+          with open("reports/ci-summary.md", "w", encoding="utf-8") as f:
+            f.write(summary + "\n")
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+            with open(step_summary, "a", encoding="utf-8") as f:
+              f.write(summary + "\n")
+          PY
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results
+          path: TestResults/
+          retention-days: 1
+
+      - name: Upload quality report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: quality-report
+          path: reports/
+          retention-days: 1
+
+  release:
+    name: Create release with report
+    runs-on: ubuntu-latest
+    needs: [ versioning, build-test-scan ]
+    if: >-
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'feature/ticket-') &&
+      needs.build-test-scan.result == 'success'
+    outputs:
+      release_url: ${{ steps.create_release.outputs.url }}
+    steps:
+      - name: Download quality report
+        uses: actions/download-artifact@v7
+        with:
+          name: quality-report
+          path: quality-report
+
+      - name: Package quality report
+        run: tar -czf quality-report-${{ needs.versioning.outputs.semver }}.tgz quality-report
+
+      - name: Create GitHub release
+        id: create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.versioning.outputs.semver }}
+          name: Release v${{ needs.versioning.outputs.semver }}
+          target_commitish: ${{ github.event.pull_request.merge_commit_sha }}
+          body: |
+            Automated release after merge into `main`.
+
+            - PR: #${{ github.event.pull_request.number }}
+            - Source branch: `${{ github.event.pull_request.head.ref }}`
+            - Target branch: `${{ github.event.pull_request.base.ref }}`
+            - Merge commit: `${{ github.event.pull_request.merge_commit_sha }}`
+          files: |
+            quality-report-${{ needs.versioning.outputs.semver }}.tgz
+
+  notify-finish:
+    name: Telegram notification
+    runs-on: ubuntu-latest
+    needs: [ versioning, build-test-scan, release ]
+    if: >-
+      always() &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'feature/ticket-')
+    steps:
+      - name: Publish workflow summary
+        if: always()
+        env:
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RELEASE_URL: ${{ needs.release.outputs.release_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERSION: ${{ needs.versioning.outputs.semver }}
+          SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          BUILD_RESULT: ${{ needs.build-test-scan.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+        run: |
+          RELEASE_LINK="${RELEASE_URL:-not created}"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Pipeline Summary
+
+          | Item | Value |
+          |---|---|
+          | Version | v${VERSION} |
+          | Branches | ${SOURCE_BRANCH} -> ${TARGET_BRANCH} |
+          | Merged at (UTC) | ${MERGED_AT} |
+          | Build/Test/Quality | ${BUILD_RESULT} |
+          | Release | ${RELEASE_RESULT} |
+
+          Links:
+          - PR: ${PR_URL}
+          - Repository: ${REPOSITORY_URL}
+          - Release: ${RELEASE_LINK}
+          - Workflow run: ${RUN_URL}
+          EOF
+
+      - name: Telegram (finish)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RELEASE_URL: ${{ needs.release.outputs.release_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.build-test-scan.result }}
+          VERSION: ${{ needs.versioning.outputs.semver }}
+          SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets are not configured. Skipping notification."
+            exit 0
+          fi
+
+          if [ "${RESULT}" = "success" ]; then
+            TITLE="✅ Pipeline done"
+          else
+            TITLE="❌ Pipeline failed"
+          fi
+
+          TEXT=$(cat <<EOF
+          <b>${TITLE}</b>
+
+          <b>Project:</b> ${{ github.repository }}
+          <b>Release:</b> <code>v${VERSION}</code>
+          <b>Merged branch:</b> <code>${SOURCE_BRANCH}</code> → <code>${TARGET_BRANCH}</code>
+          <b>Merged at (UTC):</b> ${MERGED_AT}
+
+          <b>PR:</b> <a href="${PR_URL}">#${{ github.event.pull_request.number }}</a>
+          <b>Repository:</b> <a href="${REPOSITORY_URL}">open</a>
+          <b>Release:</b> <a href="${RELEASE_URL}">open</a>
+          <b>Workflow run:</b> <a href="${RUN_URL}">open</a>
+          EOF
+          )
+
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "parse_mode=HTML" \
+            --data-urlencode "text=${TEXT}" >/dev/null
