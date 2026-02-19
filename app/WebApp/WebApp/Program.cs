@@ -10,7 +10,7 @@ if (!app.Environment.IsDevelopment())
     app.UseHsts();
 }
 
-app.UseHttpsRedirection();
+app.UseHttpsRedirection(); //1111
 app.UseRouting();
 
 app.UseAuthorization();
