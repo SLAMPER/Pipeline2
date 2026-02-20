@@ -13,7 +13,7 @@ if (!app.Environment.IsDevelopment())
 app.UseHttpsRedirection(); //1111
 app.UseRouting();
 
-app.UseAuthorization();
+app.UseAuthorization(); //2112
 
 app.MapStaticAssets();
 
